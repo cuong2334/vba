@@ -1,0 +1,1376 @@
+'==============================================================================
+' BOM CALIBRATION MONITORING SYSTEM
+' Language  : English
+' Style     : OOP-style modular VBA (Class-like using Modules + Type)
+' Version   : 3.0
+'
+' HOW TO USE:
+'   1. Open Excel VBA Editor  (Alt + F11)
+'   2. Insert > Module  for each section below
+'      OR paste everything into one module - both work.
+'   3. Run macros via  Alt + F8
+'
+' MODULE OVERVIEW:
+'   MOD_Config       - All constants, sheet names, column indexes
+'   MOD_Utils        - Shared helper functions (FindLastRow, FindLastCol, etc.)
+'   MOD_Stock        - Chemical_Stock sheet operations
+'   MOD_BOMHistory   - BOM_History sheet operations
+'   MOD_Analysis     - Analysis sheet calculations
+'   MOD_Import       - Import BOM from external file
+'   MOD_Charts       - Chart generation
+'   MOD_Warnings     - Warning checks and reporting
+'   MOD_Main         - Entry points that the user calls directly
+'==============================================================================
+
+
+
+
+'==============================================================================
+' MOD_Config
+' PURPOSE : Single place to define ALL sheet names, column positions,
+'           thresholds, and formatting colors.
+'           Change values HERE - no need to touch any other module.
+'==============================================================================
+
+' ---------- Sheet Names ----------
+Public Const SHT_STOCK      As String = "Chemical_Stock"
+Public Const SHT_BOM        As String = "BOM_History"
+Public Const SHT_ANALYSIS   As String = "Analysis"
+Public Const SHT_DASHBOARD  As String = "Dashboard"
+Public Const SHT_CONFIG     As String = "ImportConfig"
+Public Const SHT_CHARTS     As String = "Charts"
+
+' ---------- Chemical_Stock column positions ----------
+Public Const STK_COL_INDEX    As Long = 1   ' Column A : row number
+Public Const STK_COL_CHEM     As Long = 2   ' Column B : chemical name
+Public Const STK_COL_DATE_START As Long = 3 ' Column C : first date column
+' Last column before Trend is dynamic - use Utils_FindLastDataCol()
+
+' ---------- BOM_History column positions ----------
+Public Const BOM_COL_INDEX    As Long = 1   ' Column A : row number
+Public Const BOM_COL_CHEM     As Long = 2   ' Column B : chemical name
+Public Const BOM_COL_STANDARD As Long = 3   ' Column C : standard BOM value
+Public Const BOM_COL_APPLY_START As Long = 4 ' Column D : first Apply date col
+' Last Apply column before Trend is dynamic - use Utils_FindLastDataCol()
+
+' ---------- Analysis sheet column positions ----------
+Public Const ANA_COL_DATE     As Long = 1   ' Column A
+Public Const ANA_COL_CHEM     As Long = 2   ' Column B
+Public Const ANA_COL_STOCK    As Long = 3   ' Column C
+Public Const ANA_COL_ACTIVE   As Long = 4   ' Column D : active BOM
+Public Const ANA_COL_STANDARD As Long = 5   ' Column E : standard BOM
+Public Const ANA_COL_DELTA    As Long = 6   ' Column F : delta = active - standard
+Public Const ANA_COL_VELOCITY As Long = 7   ' Column G : stock / active BOM
+Public Const ANA_COL_STATUS   As Long = 8   ' Column H : HIGH / LOW / OK
+
+' ---------- External file column positions ----------
+' These define where the data lives in the file you import FROM
+Public Const EXT_COL_CHEM     As Long = 2   ' Column B : chemical name
+Public Const EXT_COL_BOM      As Long = 9   ' Column I : BOM value
+
+' ---------- Warning thresholds ----------
+Public Const WARN_DELTA_HIGH  As Double = 0.02   ' delta above this = HIGH warning
+Public Const WARN_DELTA_LOW   As Double = -0.02  ' delta below this = LOW warning
+
+' ---------- Number formats ----------
+Public Const FMT_BOM          As String = "0.000"
+Public Const FMT_DATE_HEADER  As String = "dd/mm"
+Public Const FMT_DATE_CELL    As String = "dd/mm/yyyy"
+
+' ---------- Colors (as Long = RGB values) ----------
+' Header colors
+Public Const CLR_HEADER_BG    As Long = 2040356    ' Dark navy  RGB(31, 56, 100)  -> navy blue
+Public Const CLR_HEADER_FG    As Long = 16777215   ' White      RGB(255,255,255)
+Public Const CLR_APPLY_HDR    As Long = 3044918    ' Blue       RGB(46, 117, 182) -> apply col header
+
+' Standard BOM column colors
+Public Const CLR_STD_BG       As Long = 13421568   ' Light gold  RGB(255, 242, 204)
+Public Const CLR_STD_FG       As Long = 8294400    ' Dark gold   RGB(127, 96, 0)
+
+' Delta-based cell colors
+Public Const CLR_DELTA_HIGH   As Long = 14417919   ' Light red   RGB(252, 228, 214) - tuned too high
+Public Const CLR_DELTA_LOW    As Long = 15131103   ' Light blue  RGB(221, 235, 247) - tuned too low
+Public Const CLR_DELTA_OK     As Long = 14745034   ' Light green RGB(226, 239, 218) - near standard
+
+' Row alternating background
+Public Const CLR_ROW_EVEN     As Long = 15792127   ' Very light blue RGB(242, 247, 255)
+Public Const CLR_ROW_ODD      As Long = 16777215   ' White
+
+' Trend column
+Public Const CLR_TREND_BG     As Long = 14737632   ' Light blue-grey RGB(221, 235, 247)
+
+' ---------- Trend symbols (text, no icons) ----------
+Public Const TREND_UP         As String = "UP"
+Public Const TREND_DOWN       As String = "DOWN"
+Public Const TREND_STABLE     As String = "STABLE"
+
+' ---------- Status text ----------
+Public Const STATUS_HIGH      As String = "HIGH"
+Public Const STATUS_LOW       As String = "LOW"
+Public Const STATUS_OK        As String = "OK"
+
+
+
+
+'==============================================================================
+' MOD_Utils
+' PURPOSE : Shared low-level helper functions used by all other modules.
+'           These functions do NOT know about business logic -
+'           they only deal with Excel mechanics.
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' Utils_FindLastRow
+' Returns the last used row in a given column of a worksheet.
+' Parameters:
+'   ws      - target worksheet
+'   colIdx  - column number to scan (1 = A, 2 = B, ...)
+'------------------------------------------------------------------------------
+Public Function Utils_FindLastRow(ws As Worksheet, colIdx As Long) As Long
+    Utils_FindLastRow = ws.Cells(ws.Rows.Count, colIdx).End(xlUp).Row
+End Function
+
+'------------------------------------------------------------------------------
+' Utils_FindLastCol
+' Returns the last used column in a given row of a worksheet.
+' Parameters:
+'   ws      - target worksheet
+'   rowIdx  - row number to scan (usually 1 = header row)
+'------------------------------------------------------------------------------
+Public Function Utils_FindLastCol(ws As Worksheet, rowIdx As Long) As Long
+    Utils_FindLastCol = ws.Cells(rowIdx, ws.Columns.Count).End(xlToLeft).Column
+End Function
+
+'------------------------------------------------------------------------------
+' Utils_FindLastDataCol
+' Returns the last column that contains actual data (excludes the Trend col).
+' Convention: Trend is ALWAYS the very last column.
+' Parameters:
+'   ws      - target worksheet
+'------------------------------------------------------------------------------
+Public Function Utils_FindLastDataCol(ws As Worksheet) As Long
+    ' Total last col minus 1 = last data col (Trend takes the last slot)
+    Utils_FindLastDataCol = Utils_FindLastCol(ws, 1) - 1
+End Function
+
+'------------------------------------------------------------------------------
+' Utils_GetRowBackground
+' Returns alternating background color based on row number.
+'------------------------------------------------------------------------------
+Public Function Utils_GetRowBackground(rowNum As Long) As Long
+    If rowNum Mod 2 = 0 Then
+        Utils_GetRowBackground = CLR_ROW_EVEN
+    Else
+        Utils_GetRowBackground = CLR_ROW_ODD
+    End If
+End Function
+
+'------------------------------------------------------------------------------
+' Utils_ApplyHeaderStyle
+' Applies standard header formatting to a single cell.
+'------------------------------------------------------------------------------
+Public Sub Utils_ApplyHeaderStyle(cell As Range, _
+                                   Optional bgColor As Long = CLR_HEADER_BG, _
+                                   Optional fgColor As Long = CLR_HEADER_FG)
+    With cell
+        .Font.Name = "Arial"
+        .Font.Bold = True
+        .Font.Color = fgColor
+        .Font.Size = 10
+        .Interior.Color = bgColor
+        .HorizontalAlignment = xlCenter
+        .VerticalAlignment = xlCenter
+        .WrapText = True
+    End With
+End Sub
+
+'------------------------------------------------------------------------------
+' Utils_ApplyDataStyle
+' Applies standard data row formatting to a single cell.
+'------------------------------------------------------------------------------
+Public Sub Utils_ApplyDataStyle(cell As Range, _
+                                 Optional bgColor As Long = CLR_ROW_ODD, _
+                                 Optional fgColor As Long = 0, _
+                                 Optional alignH As XlHAlign = xlHAlignCenter)
+    With cell
+        .Font.Name = "Arial"
+        .Font.Bold = False
+        .Font.Color = fgColor
+        .Font.Size = 10
+        .Interior.Color = bgColor
+        .HorizontalAlignment = alignH
+        .VerticalAlignment = xlCenter
+    End With
+End Sub
+
+'------------------------------------------------------------------------------
+' Utils_SheetExists
+' Returns True if a sheet with the given name exists in the workbook.
+'------------------------------------------------------------------------------
+Public Function Utils_SheetExists(wb As Workbook, sheetName As String) As Boolean
+    Dim sh As Worksheet
+    Utils_SheetExists = False
+    For Each sh In wb.Sheets
+        If sh.Name = sheetName Then
+            Utils_SheetExists = True
+            Exit For
+        End If
+    Next sh
+End Function
+
+'------------------------------------------------------------------------------
+' Utils_FindChemicalRow
+' Searches column B of a worksheet for an exact chemical name match.
+' Returns the row number, or 0 if not found.
+'------------------------------------------------------------------------------
+Public Function Utils_FindChemicalRow(ws As Worksheet, chemName As String) As Long
+    Dim lastRow As Long
+    Dim i       As Long
+    lastRow = Utils_FindLastRow(ws, BOM_COL_CHEM)
+    Utils_FindChemicalRow = 0
+    For i = 2 To lastRow
+        If Trim(LCase(ws.Cells(i, BOM_COL_CHEM).Value)) = Trim(LCase(chemName)) Then
+            Utils_FindChemicalRow = i
+            Exit For
+        End If
+    Next i
+End Function
+
+'------------------------------------------------------------------------------
+' Utils_GetLatestValue
+' Scans columns from startCol to endCol in a given row and returns
+' the last non-zero numeric value found (reads right-to-left).
+'------------------------------------------------------------------------------
+Public Function Utils_GetLatestValue(ws As Worksheet, _
+                                      rowNum As Long, _
+                                      startCol As Long, _
+                                      endCol As Long) As Double
+    Dim c As Long
+    Utils_GetLatestValue = 0
+    For c = endCol To startCol Step -1
+        If IsNumeric(ws.Cells(rowNum, c).Value) And ws.Cells(rowNum, c).Value > 0 Then
+            Utils_GetLatestValue = CDbl(ws.Cells(rowNum, c).Value)
+            Exit For
+        End If
+    Next c
+End Function
+
+'------------------------------------------------------------------------------
+' Utils_GetFirstValue
+' Scans columns from startCol to endCol and returns the FIRST non-zero value.
+'------------------------------------------------------------------------------
+Public Function Utils_GetFirstValue(ws As Worksheet, _
+                                     rowNum As Long, _
+                                     startCol As Long, _
+                                     endCol As Long) As Double
+    Dim c As Long
+    Utils_GetFirstValue = 0
+    For c = startCol To endCol
+        If IsNumeric(ws.Cells(rowNum, c).Value) And ws.Cells(rowNum, c).Value <> 0 Then
+            Utils_GetFirstValue = CDbl(ws.Cells(rowNum, c).Value)
+            Exit For
+        End If
+    Next c
+End Function
+
+
+
+
+'==============================================================================
+' MOD_Stock
+' PURPOSE : All operations related to the Chemical_Stock sheet.
+'           Responsible for adding new date columns and updating Trend.
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' Stock_AddNewDateEntry
+' Adds a new date column to Chemical_Stock and prompts the user to enter
+' the stock value for each chemical one by one.
+' Calls Trend and Analysis updates automatically when done.
+'------------------------------------------------------------------------------
+Public Sub Stock_AddNewDateEntry()
+
+    ' ---- Config ----
+    Dim targetSheet As String
+    targetSheet = SHT_STOCK     ' which sheet to update
+
+    ' ---- Local variables ----
+    Dim ws       As Worksheet
+    Dim dateStr  As String
+    Dim newCol   As Long
+    Dim lastRow  As Long
+    Dim i        As Long
+    Dim inputVal As String
+
+    Set ws = ThisWorkbook.Sheets(targetSheet)
+
+    ' Ask user for the new date label
+    dateStr = InputBox("Enter new date (example: 21/05):", _
+                       "Add New Stock Entry", _
+                       Format(Now(), FMT_DATE_HEADER))
+
+    ' User cancelled
+    If dateStr = "" Then
+        MsgBox "Cancelled. No changes were made.", vbInformation
+        Exit Sub
+    End If
+
+    ' Find where to insert: one column BEFORE the Trend column
+    newCol  = Utils_FindLastCol(ws, 1)   ' currently Trend is at this position
+    lastRow = Utils_FindLastRow(ws, STK_COL_CHEM)
+
+    ' Insert blank column - Trend shifts right automatically
+    ws.Columns(newCol).Insert Shift:=xlToRight
+
+    ' Write header for new date column
+    With ws.Cells(1, newCol)
+        .Value = dateStr
+        Call Utils_ApplyHeaderStyle(ws.Cells(1, newCol), CLR_APPLY_HDR)
+    End With
+
+    ' Ask for stock value per chemical
+    For i = 2 To lastRow
+        inputVal = InputBox("Enter stock quantity for:  " & ws.Cells(i, STK_COL_CHEM).Value, _
+                            "Stock Entry - " & dateStr, "")
+        If IsNumeric(inputVal) Then
+            ws.Cells(i, newCol).Value = CDbl(inputVal)
+        Else
+            ' If user skips or enters non-numeric: carry forward previous value
+            ws.Cells(i, newCol).Value = ws.Cells(i, newCol - 1).Value
+        End If
+        Call Utils_ApplyDataStyle(ws.Cells(i, newCol), _
+                                   Utils_GetRowBackground(i))
+    Next i
+
+    ' Refresh dependent data
+    Call BOMHistory_UpdateTrend
+    Call Analysis_Refresh
+
+    MsgBox "Done. Stock entry added for date: " & dateStr, vbInformation, "Stock_AddNewDateEntry"
+End Sub
+
+'------------------------------------------------------------------------------
+' Stock_UpdateTrend
+' Calculates trend direction for each chemical row in Chemical_Stock.
+' Trend compares the FIRST date column value vs the LAST date column value.
+' Result is written as text: UP / DOWN / STABLE
+'------------------------------------------------------------------------------
+Public Sub Stock_UpdateTrend()
+
+    ' ---- Config ----
+    Dim targetSheet  As String
+    Dim firstDataCol As Long    ' first date column
+    targetSheet  = SHT_STOCK
+    firstDataCol = STK_COL_DATE_START
+
+    ' ---- Local variables ----
+    Dim ws       As Worksheet
+    Dim lastRow  As Long
+    Dim lastDataCol As Long
+    Dim trendCol As Long
+    Dim i        As Long
+    Dim firstVal As Double
+    Dim lastVal  As Double
+
+    Set ws       = ThisWorkbook.Sheets(targetSheet)
+    lastRow      = Utils_FindLastRow(ws, STK_COL_CHEM)
+    lastDataCol  = Utils_FindLastDataCol(ws)   ' last col before Trend
+    trendCol     = lastDataCol + 1             ' Trend column position
+
+    For i = 2 To lastRow
+
+        firstVal = Utils_GetFirstValue(ws, i, firstDataCol, lastDataCol)
+        lastVal  = Utils_GetLatestValue(ws, i, firstDataCol, lastDataCol)
+
+        ' Determine direction
+        Dim trendText As String
+        If lastVal > firstVal Then
+            trendText = TREND_UP
+        ElseIf lastVal < firstVal Then
+            trendText = TREND_DOWN
+        Else
+            trendText = TREND_STABLE
+        End If
+
+        ' Write trend
+        With ws.Cells(i, trendCol)
+            .Value = trendText
+            .Font.Name = "Arial"
+            .Font.Bold = True
+            .Font.Size = 10
+            .HorizontalAlignment = xlCenter
+            .Interior.Color = CLR_TREND_BG
+        End With
+
+    Next i
+
+End Sub
+
+
+
+
+'==============================================================================
+' MOD_BOMHistory
+' PURPOSE : All operations on the BOM_History sheet.
+'           Handles trend calculation and column formatting logic.
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' BOMHistory_UpdateTrend
+' For each chemical row in BOM_History, calculates:
+'   - Direction (UP / DOWN / STABLE) based on first vs last Apply value
+'   - Also takes Standard BOM into account: if last value = standard, mark STABLE
+' Writes result to the Trend column (last column).
+'------------------------------------------------------------------------------
+Public Sub BOMHistory_UpdateTrend()
+
+    ' ---- Config ----
+    Dim targetSheet  As String
+    Dim firstApply   As Long
+    targetSheet = SHT_BOM
+    firstApply  = BOM_COL_APPLY_START
+
+    ' ---- Local variables ----
+    Dim ws          As Worksheet
+    Dim lastRow     As Long
+    Dim lastDataCol As Long
+    Dim trendCol    As Long
+    Dim i           As Long
+    Dim firstVal    As Double
+    Dim lastVal     As Double
+    Dim stdVal      As Double
+    Dim delta       As Double
+    Dim trendText   As String
+
+    Set ws       = ThisWorkbook.Sheets(targetSheet)
+    lastRow      = Utils_FindLastRow(ws, BOM_COL_CHEM)
+    lastDataCol  = Utils_FindLastDataCol(ws)
+    trendCol     = lastDataCol + 1
+
+    For i = 2 To lastRow
+
+        ' Skip if no Apply data yet
+        If ws.Cells(i, firstApply).Value = "" Then GoTo NextRow
+
+        firstVal = Utils_GetFirstValue(ws, i, firstApply, lastDataCol)
+        lastVal  = Utils_GetLatestValue(ws, i, firstApply, lastDataCol)
+        stdVal   = ws.Cells(i, BOM_COL_STANDARD).Value
+        delta    = lastVal - stdVal
+
+        ' If last value is very close to standard, treat as STABLE
+        If Abs(delta) < 0.001 Then
+            trendText = TREND_STABLE
+        ElseIf lastVal > firstVal Then
+            trendText = TREND_UP
+        ElseIf lastVal < firstVal Then
+            trendText = TREND_DOWN
+        Else
+            trendText = TREND_STABLE
+        End If
+
+        With ws.Cells(i, trendCol)
+            .Value = trendText
+            .Font.Name = "Arial"
+            .Font.Bold = True
+            .Font.Size = 10
+            .HorizontalAlignment = xlCenter
+            .Interior.Color = CLR_TREND_BG
+        End With
+
+NextRow:
+    Next i
+
+    ' Also update Stock trend for consistency
+    Call Stock_UpdateTrend
+
+End Sub
+
+'------------------------------------------------------------------------------
+' BOMHistory_FormatApplyColumns
+' Scans every Apply column (D onwards) and colors each cell based on
+' how far the BOM value is from the Standard BOM in column C.
+'   - Above threshold  => CLR_DELTA_HIGH (light red)
+'   - Below threshold  => CLR_DELTA_LOW  (light blue)
+'   - Within threshold => CLR_DELTA_OK   (light green)
+'------------------------------------------------------------------------------
+Public Sub BOMHistory_FormatApplyColumns()
+
+    ' ---- Config ----
+    Dim targetSheet   As String
+    Dim firstApply    As Long
+    Dim threshHigh    As Double
+    Dim threshLow     As Double
+    targetSheet = SHT_BOM
+    firstApply  = BOM_COL_APPLY_START
+    threshHigh  = WARN_DELTA_HIGH
+    threshLow   = WARN_DELTA_LOW
+
+    ' ---- Local variables ----
+    Dim ws          As Worksheet
+    Dim lastRow     As Long
+    Dim lastDataCol As Long
+    Dim i           As Long
+    Dim c           As Long
+    Dim stdVal      As Double
+    Dim activeVal   As Double
+    Dim delta       As Double
+    Dim cellColor   As Long
+
+    Set ws       = ThisWorkbook.Sheets(targetSheet)
+    lastRow      = Utils_FindLastRow(ws, BOM_COL_CHEM)
+    lastDataCol  = Utils_FindLastDataCol(ws)
+
+    For i = 2 To lastRow
+        stdVal = ws.Cells(i, BOM_COL_STANDARD).Value
+
+        For c = firstApply To lastDataCol
+            If IsNumeric(ws.Cells(i, c).Value) And ws.Cells(i, c).Value > 0 Then
+                activeVal = ws.Cells(i, c).Value
+                delta     = activeVal - stdVal
+
+                ' Assign color based on delta
+                If delta > threshHigh Then
+                    cellColor = CLR_DELTA_HIGH
+                ElseIf delta < threshLow Then
+                    cellColor = CLR_DELTA_LOW
+                Else
+                    cellColor = CLR_DELTA_OK
+                End If
+
+                With ws.Cells(i, c)
+                    .Interior.Color = cellColor
+                    .NumberFormat   = FMT_BOM
+                    .HorizontalAlignment = xlCenter
+                End With
+            End If
+        Next c
+    Next i
+
+End Sub
+
+
+
+
+'==============================================================================
+' MOD_Analysis
+' PURPOSE : Builds and refreshes the Analysis sheet.
+'           Pulls the latest stock and BOM values, computes Delta,
+'           Velocity (days remaining estimate), and Status.
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' Analysis_Refresh
+' Clears and rebuilds the entire Analysis sheet from current data in
+' Chemical_Stock and BOM_History.
+'
+' Delta    = Active BOM - Standard BOM
+' Velocity = Current Stock / Active BOM  (estimated days of stock remaining)
+' Status   = HIGH if Delta > threshold, LOW if below, OK if within range
+'------------------------------------------------------------------------------
+Public Sub Analysis_Refresh()
+
+    ' ---- Config ----
+    Dim bomSheet    As String
+    Dim stockSheet  As String
+    Dim anaSheet    As String
+    Dim threshHigh  As Double
+    Dim threshLow   As Double
+    bomSheet   = SHT_BOM
+    stockSheet = SHT_STOCK
+    anaSheet   = SHT_ANALYSIS
+    threshHigh = WARN_DELTA_HIGH
+    threshLow  = WARN_DELTA_LOW
+
+    ' ---- Local variables ----
+    Dim wsAna       As Worksheet
+    Dim wsBOM       As Worksheet
+    Dim wsStock     As Worksheet
+    Dim lastRowBOM  As Long
+    Dim lastColBOM  As Long
+    Dim lastColStk  As Long
+    Dim i           As Long
+    Dim anaRow      As Long
+    Dim chemName    As String
+    Dim activeBOM   As Double
+    Dim stdBOM      As Double
+    Dim currStock   As Double
+    Dim delta       As Double
+    Dim statusText  As String
+    Dim statusColor As Long
+    Dim deltaColor  As Long
+    Dim bgColor     As Long
+    Dim stockRow    As Long
+
+    Set wsAna   = ThisWorkbook.Sheets(anaSheet)
+    Set wsBOM   = ThisWorkbook.Sheets(bomSheet)
+    Set wsStock = ThisWorkbook.Sheets(stockSheet)
+
+    lastRowBOM  = Utils_FindLastRow(wsBOM, BOM_COL_CHEM)
+    lastColBOM  = Utils_FindLastDataCol(wsBOM)
+    lastColStk  = Utils_FindLastDataCol(wsStock)
+
+    ' Clear existing data rows (keep header row 1)
+    Dim anaLastRow As Long
+    anaLastRow = Utils_FindLastRow(wsAna, ANA_COL_CHEM)
+    If anaLastRow >= 2 Then
+        wsAna.Range("A2:H" & anaLastRow).ClearContents
+        wsAna.Range("A2:H" & anaLastRow).Interior.ColorIndex = xlNone
+    End If
+
+    anaRow = 2
+
+    For i = 2 To lastRowBOM
+
+        chemName = Trim(wsBOM.Cells(i, BOM_COL_CHEM).Value)
+        If chemName = "" Then GoTo NextChemical
+
+        ' --- Get latest Active BOM from BOM_History ---
+        activeBOM = Utils_GetLatestValue(wsBOM, i, BOM_COL_APPLY_START, lastColBOM)
+
+        ' --- Get Standard BOM ---
+        stdBOM = wsBOM.Cells(i, BOM_COL_STANDARD).Value
+
+        ' --- Find matching row in Chemical_Stock and get latest stock ---
+        stockRow  = Utils_FindChemicalRow(wsStock, chemName)
+        currStock = 0
+        If stockRow > 0 Then
+            currStock = Utils_GetLatestValue(wsStock, stockRow, STK_COL_DATE_START, lastColStk)
+        End If
+
+        ' --- Compute Delta ---
+        delta = activeBOM - stdBOM
+
+        ' --- Determine Status and Colors ---
+        If delta > threshHigh Then
+            statusText  = STATUS_HIGH
+            statusColor = CLR_DELTA_HIGH
+            deltaColor  = CLR_DELTA_HIGH
+        ElseIf delta < threshLow Then
+            statusText  = STATUS_LOW
+            statusColor = CLR_DELTA_LOW
+            deltaColor  = CLR_DELTA_LOW
+        Else
+            statusText  = STATUS_OK
+            statusColor = CLR_DELTA_OK
+            deltaColor  = CLR_DELTA_OK
+        End If
+
+        bgColor = Utils_GetRowBackground(anaRow)
+
+        ' --- Write to Analysis sheet ---
+        wsAna.Cells(anaRow, ANA_COL_DATE).Value     = Format(Now(), FMT_DATE_CELL)
+        wsAna.Cells(anaRow, ANA_COL_CHEM).Value     = chemName
+        wsAna.Cells(anaRow, ANA_COL_STOCK).Value    = currStock
+        wsAna.Cells(anaRow, ANA_COL_ACTIVE).Value   = activeBOM
+        wsAna.Cells(anaRow, ANA_COL_STANDARD).Value = stdBOM
+        wsAna.Cells(anaRow, ANA_COL_DELTA).Value    = delta
+        wsAna.Cells(anaRow, ANA_COL_STATUS).Value   = statusText
+
+        ' Velocity: estimated remaining days (stock / daily usage approximated by BOM)
+        If activeBOM > 0 Then
+            wsAna.Cells(anaRow, ANA_COL_VELOCITY).Value = Round(currStock / activeBOM, 1)
+        Else
+            wsAna.Cells(anaRow, ANA_COL_VELOCITY).Value = "N/A"
+        End If
+
+        ' Number formats
+        wsAna.Cells(anaRow, ANA_COL_ACTIVE).NumberFormat   = FMT_BOM
+        wsAna.Cells(anaRow, ANA_COL_STANDARD).NumberFormat = FMT_BOM
+        wsAna.Cells(anaRow, ANA_COL_DELTA).NumberFormat    = FMT_BOM
+
+        ' --- Apply cell formatting ---
+        Dim col As Long
+        For col = 1 To 8
+            Call Utils_ApplyDataStyle(wsAna.Cells(anaRow, col), bgColor)
+        Next col
+
+        ' Override: chemical name is left-aligned
+        wsAna.Cells(anaRow, ANA_COL_CHEM).HorizontalAlignment = xlLeft
+
+        ' Override: delta and status get their own color
+        wsAna.Cells(anaRow, ANA_COL_DELTA).Interior.Color  = deltaColor
+        wsAna.Cells(anaRow, ANA_COL_STATUS).Interior.Color = statusColor
+        wsAna.Cells(anaRow, ANA_COL_STATUS).Font.Bold      = True
+
+        anaRow = anaRow + 1
+
+NextChemical:
+    Next i
+
+End Sub
+
+
+
+
+'==============================================================================
+' MOD_Import
+' PURPOSE : Handles importing BOM values from an external Excel file.
+'
+' FLOW:
+'   1. Prompt user to select external file
+'   2. Open the file (read-only, no UI)
+'   3. Insert new Apply column in BOM_History (before Trend)
+'   4. Copy previous snapshot values as default
+'   5. For each chemical in BOM_History, look up name in external file col B
+'      and read BOM value from col I (EXT_COL_BOM)
+'   6. If found: overwrite with new value
+'      If NOT found: keep previous snapshot value unchanged
+'   7. Close external file, reformat, refresh Analysis
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' Import_BOMFromExternalFile
+' Main import routine. Calls all sub-steps in order.
+'------------------------------------------------------------------------------
+Public Sub Import_BOMFromExternalFile()
+
+    ' ---- Config ----
+    ' Column positions in the external file are defined in MOD_Config:
+    '   EXT_COL_CHEM = 2 (column B)
+    '   EXT_COL_BOM  = 9 (column I)
+    Dim targetBOMSheet As String
+    targetBOMSheet = SHT_BOM
+
+    ' ---- Local variables ----
+    Dim ws          As Worksheet
+    Dim extWb       As Workbook
+    Dim extWs       As Worksheet
+    Dim filePath    As String
+    Dim newColIdx   As Long
+    Dim updatedCount As Long
+
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts  = False
+
+    On Error GoTo ErrorHandler
+
+    Set ws = ThisWorkbook.Sheets(targetBOMSheet)
+
+    ' --- Step 1: Let user pick the external file ---
+    filePath = Application.GetOpenFilename( _
+        FileFilter:="Excel Files (*.xlsx;*.xlsm;*.xls),*.xlsx;*.xlsm;*.xls", _
+        Title:="Select external BOM file to import")
+
+    If filePath = "False" Then
+        MsgBox "Import cancelled. No changes were made.", vbInformation
+        GoTo CleanUp
+    End If
+
+    ' --- Step 2: Open external file silently ---
+    Set extWb = Workbooks.Open(Filename:=filePath, ReadOnly:=True, UpdateLinks:=False)
+    Set extWs = extWb.Sheets(1)
+
+    ' --- Step 3: Create the new Apply column ---
+    newColIdx = Import_CreateNewApplyColumn(ws)
+
+    ' --- Step 4: Copy previous snapshot into new column ---
+    Call Import_CopyPreviousSnapshot(ws, newColIdx)
+
+    ' --- Step 5 + 6: Match chemicals and update values ---
+    updatedCount = Import_MatchAndUpdate(ws, extWs, newColIdx)
+
+    ' --- Done: close external file ---
+    extWb.Close SaveChanges:=False
+
+    ' --- Refresh formatting and downstream sheets ---
+    Call BOMHistory_FormatApplyColumns
+    Call BOMHistory_UpdateTrend
+    Call Analysis_Refresh
+
+    MsgBox "Import complete." & vbNewLine & _
+           "New column: Apply " & Format(Now(), FMT_DATE_HEADER) & vbNewLine & _
+           "Chemicals updated : " & updatedCount & vbNewLine & _
+           "Chemicals kept    : " & _
+               (Utils_FindLastRow(ws, BOM_COL_CHEM) - 1 - updatedCount), _
+           vbInformation, "Import_BOMFromExternalFile"
+
+    GoTo CleanUp
+
+ErrorHandler:
+    MsgBox "ERROR in Import_BOMFromExternalFile:" & vbNewLine & Err.Description, _
+           vbCritical, "Import Error"
+    If Not extWb Is Nothing Then extWb.Close SaveChanges:=False
+
+CleanUp:
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts  = True
+
+End Sub
+
+'------------------------------------------------------------------------------
+' Import_CreateNewApplyColumn
+' Inserts a blank column just before the Trend column in BOM_History,
+' writes the date header, and returns the column index.
+'------------------------------------------------------------------------------
+Private Function Import_CreateNewApplyColumn(ws As Worksheet) As Long
+    Dim trendCol  As Long
+    Dim newCol    As Long
+    Dim headerVal As String
+
+    trendCol  = Utils_FindLastCol(ws, 1)   ' Trend is currently at this position
+    newCol    = trendCol                   ' insert here; Trend shifts right
+    headerVal = "Apply " & Format(Now(), FMT_DATE_HEADER)
+
+    ws.Columns(newCol).Insert Shift:=xlToRight
+
+    With ws.Cells(1, newCol)
+        .Value = headerVal
+        Call Utils_ApplyHeaderStyle(ws.Cells(1, newCol), CLR_APPLY_HDR)
+    End With
+
+    Import_CreateNewApplyColumn = newCol
+End Function
+
+'------------------------------------------------------------------------------
+' Import_CopyPreviousSnapshot
+' Copies values from the Apply column immediately to the left of newColIdx
+' into newColIdx. This sets the "default" for chemicals not found in the file.
+'------------------------------------------------------------------------------
+Private Sub Import_CopyPreviousSnapshot(ws As Worksheet, newColIdx As Long)
+    Dim prevCol  As Long
+    Dim lastRow  As Long
+    Dim i        As Long
+
+    prevCol = newColIdx - 1
+
+    ' Only copy if there is a previous Apply column (col D or later)
+    If prevCol < BOM_COL_APPLY_START Then Exit Sub
+
+    lastRow = Utils_FindLastRow(ws, BOM_COL_CHEM)
+
+    For i = 2 To lastRow
+        ws.Cells(i, newColIdx).Value         = ws.Cells(i, prevCol).Value
+        ws.Cells(i, newColIdx).NumberFormat  = FMT_BOM
+        ' Light grey to indicate "carried over, not yet confirmed"
+        ws.Cells(i, newColIdx).Interior.Color = RGB(242, 242, 242)
+    Next i
+End Sub
+
+'------------------------------------------------------------------------------
+' Import_MatchAndUpdate
+' For each row in BOM_History (col B = chemical name),
+' searches the external worksheet for a matching name (col EXT_COL_CHEM).
+' If found and the value in EXT_COL_BOM is numeric > 0, writes it to newColIdx.
+' Returns the number of chemicals successfully updated.
+'------------------------------------------------------------------------------
+Private Function Import_MatchAndUpdate(ws        As Worksheet, _
+                                        extWs     As Worksheet, _
+                                        newColIdx As Long) As Long
+    ' ---- Config (where to read from external file) ----
+    Dim extChemCol As Long
+    Dim extBOMCol  As Long
+    extChemCol = EXT_COL_CHEM   ' column B in external file
+    extBOMCol  = EXT_COL_BOM    ' column I in external file
+
+    ' ---- Local variables ----
+    Dim lastRowBOM As Long
+    Dim lastRowExt As Long
+    Dim i          As Long
+    Dim j          As Long
+    Dim chemName   As String
+    Dim extChem    As String
+    Dim bomVal     As Variant
+    Dim found      As Boolean
+    Dim count      As Long
+
+    lastRowBOM = Utils_FindLastRow(ws, BOM_COL_CHEM)
+    lastRowExt = Utils_FindLastRow(extWs, extChemCol)
+    count = 0
+
+    For i = 2 To lastRowBOM
+        chemName = Trim(ws.Cells(i, BOM_COL_CHEM).Value)
+        found = False
+
+        For j = 1 To lastRowExt
+            extChem = Trim(extWs.Cells(j, extChemCol).Value)
+
+            If LCase(extChem) = LCase(chemName) Then
+                bomVal = extWs.Cells(j, extBOMCol).Value
+
+                If IsNumeric(bomVal) And CDbl(bomVal) > 0 Then
+                    ws.Cells(i, newColIdx).Value         = CDbl(bomVal)
+                    ws.Cells(i, newColIdx).NumberFormat  = FMT_BOM
+                    ws.Cells(i, newColIdx).Interior.Color = CLR_DELTA_OK  ' green = updated
+                    count = count + 1
+                End If
+
+                found = True
+                Exit For
+            End If
+        Next j
+
+        ' Not found: cell already holds carried-over value (light grey from snapshot step)
+        ' No action needed here.
+    Next i
+
+    Import_MatchAndUpdate = count
+End Function
+
+
+
+
+'==============================================================================
+' MOD_Charts
+' PURPOSE : Creates or refreshes chart objects in the "Charts" sheet.
+'
+' Chart 1 - BOM Trend:
+'   Each chemical gets one solid line (actual BOM history)
+'   and one dashed horizontal line (Standard BOM).
+'
+' Chart 2 - Stock Trend Overlay:
+'   One line per chemical showing stock level over time.
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' Charts_Generate
+' Deletes and recreates the Charts sheet, then builds both charts.
+'------------------------------------------------------------------------------
+Public Sub Charts_Generate()
+
+    ' ---- Config ----
+    Dim bomSheet   As String
+    Dim stockSheet As String
+    Dim chartSheet As String
+    bomSheet   = SHT_BOM
+    stockSheet = SHT_STOCK
+    chartSheet = SHT_CHARTS
+
+    ' Chart 1 dimensions (Left, Top, Width, Height in points)
+    Dim c1Left   As Long: c1Left   = 10
+    Dim c1Top    As Long: c1Top    = 40
+    Dim c1Width  As Long: c1Width  = 680
+    Dim c1Height As Long: c1Height = 300
+
+    ' Chart 2 dimensions
+    Dim c2Left   As Long: c2Left   = 10
+    Dim c2Top    As Long: c2Top    = 370
+    Dim c2Width  As Long: c2Width  = 680
+    Dim c2Height As Long: c2Height = 300
+
+    ' ---- Local variables ----
+    Dim wsBOM    As Worksheet
+    Dim wsStock  As Worksheet
+    Dim wsChart  As Worksheet
+
+    Application.ScreenUpdating = False
+
+    Set wsBOM   = ThisWorkbook.Sheets(bomSheet)
+    Set wsStock = ThisWorkbook.Sheets(stockSheet)
+
+    ' Delete old Charts sheet if it exists, then recreate
+    If Utils_SheetExists(ThisWorkbook, chartSheet) Then
+        Application.DisplayAlerts = False
+        ThisWorkbook.Sheets(chartSheet).Delete
+        Application.DisplayAlerts = True
+    End If
+
+    Set wsChart = ThisWorkbook.Sheets.Add( _
+                    After:=ThisWorkbook.Sheets(ThisWorkbook.Sheets.Count))
+    wsChart.Name = chartSheet
+    wsChart.Tab.Color = RGB(200, 0, 100)
+    wsChart.Cells(1, 1).Value = "BOM Calibration Charts  |  Generated: " & Now()
+    wsChart.Cells(1, 1).Font.Bold = True
+
+    ' Build Chart 1: BOM Trend
+    Call Charts_BuildBOMTrendChart(wsChart, wsBOM, c1Left, c1Top, c1Width, c1Height)
+
+    ' Build Chart 2: Stock Overlay
+    Call Charts_BuildStockOverlayChart(wsChart, wsStock, c2Left, c2Top, c2Width, c2Height)
+
+    MsgBox "Charts generated successfully in sheet: " & chartSheet, _
+           vbInformation, "Charts_Generate"
+
+    Application.ScreenUpdating = True
+End Sub
+
+'------------------------------------------------------------------------------
+' Charts_BuildBOMTrendChart
+' Private helper: draws the BOM Trend chart with standard BOM dashed lines.
+'------------------------------------------------------------------------------
+Private Sub Charts_BuildBOMTrendChart(wsChart  As Worksheet, _
+                                       wsBOM    As Worksheet, _
+                                       posLeft  As Long, _
+                                       posTop   As Long, _
+                                       posWidth As Long, _
+                                       posHeight As Long)
+    Dim co       As ChartObject
+    Dim cht      As Chart
+    Dim ser      As Series
+    Dim lastRow  As Long
+    Dim lastCol  As Long
+    Dim i        As Long
+    Dim k        As Long
+    Dim numPts   As Long
+    Dim stdVals() As Double
+    Dim applyRng As Range
+
+    lastRow = Utils_FindLastRow(wsBOM, BOM_COL_CHEM)
+    lastCol = Utils_FindLastDataCol(wsBOM)
+    numPts  = lastCol - BOM_COL_APPLY_START + 1
+
+    Set co  = wsChart.ChartObjects.Add(posLeft, posTop, posWidth, posHeight)
+    Set cht = co.Chart
+
+    cht.ChartType = xlLine
+    Do While cht.SeriesCollection.Count > 0
+        cht.SeriesCollection(1).Delete
+    Loop
+
+    Set applyRng = wsBOM.Range(wsBOM.Cells(1, BOM_COL_APPLY_START), _
+                               wsBOM.Cells(1, lastCol))
+
+    ' --- Solid lines: actual BOM history per chemical ---
+    For i = 2 To lastRow
+        Set ser     = cht.SeriesCollection.NewSeries
+        ser.Name    = wsBOM.Cells(i, BOM_COL_CHEM).Value & " (Actual)"
+        ser.Values  = wsBOM.Range(wsBOM.Cells(i, BOM_COL_APPLY_START), _
+                                   wsBOM.Cells(i, lastCol))
+        ser.XValues = applyRng
+        ser.MarkerStyle = xlMarkerStyleCircle
+        ser.MarkerSize  = 5
+    Next i
+
+    ' --- Dashed lines: Standard BOM (flat horizontal line) ---
+    For i = 2 To lastRow
+        ReDim stdVals(1 To numPts)
+        For k = 1 To numPts
+            stdVals(k) = wsBOM.Cells(i, BOM_COL_STANDARD).Value
+        Next k
+
+        Set ser     = cht.SeriesCollection.NewSeries
+        ser.Name    = wsBOM.Cells(i, BOM_COL_CHEM).Value & " (Standard)"
+        ser.Values  = stdVals
+        ser.XValues = applyRng
+        ser.Format.Line.DashStyle  = msoLineDash
+        ser.Format.Line.Weight     = 1.5
+        ser.MarkerStyle = xlMarkerStyleNone
+    Next i
+
+    ' Style
+    With cht
+        .HasTitle = True
+        .ChartTitle.Text = "BOM Trend vs Standard BOM"
+        .ChartTitle.Font.Size  = 13
+        .ChartTitle.Font.Bold  = True
+        .HasLegend = True
+        .Legend.Position = xlLegendPositionBottom
+        .PlotArea.Interior.Color = RGB(248, 250, 255)
+        .ChartArea.Border.LineStyle = xlContinuous
+        .ChartArea.Border.Color     = CLR_HEADER_BG
+    End With
+End Sub
+
+'------------------------------------------------------------------------------
+' Charts_BuildStockOverlayChart
+' Private helper: draws the Stock Trend chart.
+'------------------------------------------------------------------------------
+Private Sub Charts_BuildStockOverlayChart(wsChart  As Worksheet, _
+                                           wsStock  As Worksheet, _
+                                           posLeft  As Long, _
+                                           posTop   As Long, _
+                                           posWidth As Long, _
+                                           posHeight As Long)
+    Dim co       As ChartObject
+    Dim cht      As Chart
+    Dim ser      As Series
+    Dim lastRow  As Long
+    Dim lastCol  As Long
+    Dim i        As Long
+    Dim stockRng As Range
+
+    lastRow = Utils_FindLastRow(wsStock, STK_COL_CHEM)
+    lastCol = Utils_FindLastDataCol(wsStock)
+
+    Set co  = wsChart.ChartObjects.Add(posLeft, posTop, posWidth, posHeight)
+    Set cht = co.Chart
+
+    cht.ChartType = xlLine
+    Do While cht.SeriesCollection.Count > 0
+        cht.SeriesCollection(1).Delete
+    Loop
+
+    Set stockRng = wsStock.Range(wsStock.Cells(1, STK_COL_DATE_START), _
+                                  wsStock.Cells(1, lastCol))
+
+    For i = 2 To lastRow
+        Set ser     = cht.SeriesCollection.NewSeries
+        ser.Name    = wsStock.Cells(i, STK_COL_CHEM).Value
+        ser.Values  = wsStock.Range(wsStock.Cells(i, STK_COL_DATE_START), _
+                                    wsStock.Cells(i, lastCol))
+        ser.XValues = stockRng
+        ser.MarkerStyle = xlMarkerStyleSquare
+        ser.MarkerSize  = 5
+    Next i
+
+    With cht
+        .HasTitle = True
+        .ChartTitle.Text = "Stock Level Trend Overlay"
+        .ChartTitle.Font.Size  = 13
+        .ChartTitle.Font.Bold  = True
+        .HasLegend = True
+        .Legend.Position = xlLegendPositionBottom
+        .PlotArea.Interior.Color = RGB(248, 252, 248)
+        .ChartArea.Border.LineStyle = xlContinuous
+        .ChartArea.Border.Color     = CLR_HEADER_BG
+    End With
+End Sub
+
+
+
+
+'==============================================================================
+' MOD_Warnings
+' PURPOSE : Scans the Analysis sheet and generates a summary warning report.
+'           Groups chemicals into HIGH / LOW / OK buckets and displays a
+'           formatted message box.
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' Warnings_CheckAll
+' Iterates over Analysis rows, reads Delta, and classifies each chemical.
+' Displays a formatted report as a MsgBox.
+'------------------------------------------------------------------------------
+Public Sub Warnings_CheckAll()
+
+    ' ---- Config ----
+    Dim targetSheet As String
+    Dim threshHigh  As Double
+    Dim threshLow   As Double
+    targetSheet = SHT_ANALYSIS
+    threshHigh  = WARN_DELTA_HIGH
+    threshLow   = WARN_DELTA_LOW
+
+    ' ---- Local variables ----
+    Dim ws       As Worksheet
+    Dim lastRow  As Long
+    Dim i        As Long
+    Dim delta    As Double
+    Dim chem     As String
+    Dim active   As Double
+    Dim standard As Double
+
+    Dim listHigh As String
+    Dim listLow  As String
+    Dim listOK   As String
+    Dim report   As String
+
+    Set ws = ThisWorkbook.Sheets(targetSheet)
+    lastRow = Utils_FindLastRow(ws, ANA_COL_CHEM)
+
+    listHigh = "": listLow = "": listOK = ""
+
+    For i = 2 To lastRow
+
+        If Not IsNumeric(ws.Cells(i, ANA_COL_DELTA).Value) Then GoTo NextWarning
+
+        chem     = ws.Cells(i, ANA_COL_CHEM).Value
+        active   = ws.Cells(i, ANA_COL_ACTIVE).Value
+        standard = ws.Cells(i, ANA_COL_STANDARD).Value
+        delta    = ws.Cells(i, ANA_COL_DELTA).Value
+
+        Dim line As String
+        line = "  " & chem & _
+               "   Active=" & Format(active,   FMT_BOM) & _
+               "  Std="    & Format(standard, FMT_BOM) & _
+               "  Delta="  & Format(delta,    FMT_BOM) & vbNewLine
+
+        If delta > threshHigh Then
+            listHigh = listHigh & line
+        ElseIf delta < threshLow Then
+            listLow = listLow & line
+        Else
+            listOK = listOK & line
+        End If
+
+NextWarning:
+    Next i
+
+    ' Build report
+    report = "BOM CALIBRATION WARNING REPORT" & vbNewLine & _
+             "Generated: " & Format(Now(), "dd/mm/yyyy hh:mm") & vbNewLine & _
+             String(50, "-") & vbNewLine & vbNewLine
+
+    If listHigh <> "" Then
+        report = report & _
+                 "TUNED HIGH  (Delta > +" & Format(threshHigh, FMT_BOM) & "):" & vbNewLine & _
+                 listHigh & vbNewLine
+    End If
+
+    If listLow <> "" Then
+        report = report & _
+                 "TUNED LOW   (Delta < " & Format(threshLow, FMT_BOM) & "):" & vbNewLine & _
+                 listLow & vbNewLine
+    End If
+
+    If listOK <> "" Then
+        report = report & _
+                 "WITHIN RANGE (OK):" & vbNewLine & _
+                 listOK & vbNewLine
+    End If
+
+    If listHigh = "" And listLow = "" Then
+        report = report & "All chemicals are within the acceptable BOM range." & vbNewLine
+    End If
+
+    MsgBox report, vbInformation, "Warnings_CheckAll"
+End Sub
+
+'------------------------------------------------------------------------------
+' Warnings_SearchChemical
+' Prompts user to enter a keyword, searches for matching chemical names
+' across BOM_History and Chemical_Stock, and shows a detailed summary.
+'------------------------------------------------------------------------------
+Public Sub Warnings_SearchChemical()
+
+    ' ---- Config ----
+    Dim bomSheet   As String
+    Dim stockSheet As String
+    bomSheet   = SHT_BOM
+    stockSheet = SHT_STOCK
+
+    ' ---- Local variables ----
+    Dim wsBOM    As Worksheet
+    Dim wsStock  As Worksheet
+    Dim keyword  As String
+    Dim lastRow  As Long
+    Dim lastCol  As Long
+    Dim lastColSt As Long
+    Dim i        As Long
+    Dim found    As Boolean
+    Dim result   As String
+    Dim chemName As String
+    Dim active   As Double
+    Dim standard As Double
+    Dim delta    As Double
+    Dim stock    As Double
+    Dim stockRow As Long
+
+    keyword = InputBox("Enter chemical name (or partial name) to search:", _
+                       "Search Chemical", "")
+    If keyword = "" Then Exit Sub
+
+    Set wsBOM    = ThisWorkbook.Sheets(bomSheet)
+    Set wsStock  = ThisWorkbook.Sheets(stockSheet)
+    keyword      = LCase(Trim(keyword))
+    lastRow      = Utils_FindLastRow(wsBOM, BOM_COL_CHEM)
+    lastCol      = Utils_FindLastDataCol(wsBOM)
+    lastColSt    = Utils_FindLastDataCol(wsStock)
+    found        = False
+    result       = ""
+
+    For i = 2 To lastRow
+        chemName = wsBOM.Cells(i, BOM_COL_CHEM).Value
+
+        If InStr(1, LCase(chemName), keyword) > 0 Then
+            found    = True
+            standard = wsBOM.Cells(i, BOM_COL_STANDARD).Value
+            active   = Utils_GetLatestValue(wsBOM, i, BOM_COL_APPLY_START, lastCol)
+            delta    = active - standard
+
+            ' Get current stock
+            stockRow = Utils_FindChemicalRow(wsStock, chemName)
+            stock = 0
+            If stockRow > 0 Then
+                stock = Utils_GetLatestValue(wsStock, stockRow, STK_COL_DATE_START, lastColSt)
+            End If
+
+            Dim statusLabel As String
+            If delta > WARN_DELTA_HIGH Then
+                statusLabel = "TUNED HIGH"
+            ElseIf delta < WARN_DELTA_LOW Then
+                statusLabel = "TUNED LOW"
+            Else
+                statusLabel = "OK"
+            End If
+
+            result = result & _
+                     "Chemical    : " & chemName & vbNewLine & _
+                     "Standard BOM: " & Format(standard, FMT_BOM) & vbNewLine & _
+                     "Active BOM  : " & Format(active,   FMT_BOM) & vbNewLine & _
+                     "Delta       : " & Format(delta,    FMT_BOM) & vbNewLine & _
+                     "Status      : " & statusLabel & vbNewLine & _
+                     "Current Stock: " & stock & vbNewLine & _
+                     String(40, "-") & vbNewLine
+        End If
+    Next i
+
+    If Not found Then
+        MsgBox "No chemical found matching: """ & keyword & """", _
+               vbExclamation, "Search Result"
+    Else
+        MsgBox result, vbInformation, "Search Result: " & keyword
+    End If
+End Sub
+
+
+
+
+'==============================================================================
+' MOD_Main
+' PURPOSE : Public entry points that users call directly via Alt+F8.
+'           Each Sub here is a single-step action with a clear name.
+'           They delegate all real work to the other modules.
+'==============================================================================
+
+'------------------------------------------------------------------------------
+' Main_RunAll
+' Runs the full refresh pipeline:
+'   BOM Trend -> Format -> Analysis
+' Does NOT regenerate charts (charts are heavier - call separately).
+'------------------------------------------------------------------------------
+Public Sub Main_RunAll()
+    Application.ScreenUpdating = False
+
+    Call BOMHistory_UpdateTrend        ' Step 1: recalculate trend arrows
+    Call BOMHistory_FormatApplyColumns ' Step 2: recolor BOM cells by delta
+    Call Analysis_Refresh              ' Step 3: rebuild Analysis sheet
+
+    Application.ScreenUpdating = True
+
+    MsgBox "Full refresh complete." & vbNewLine & _
+           "  - BOM Trend      : updated" & vbNewLine & _
+           "  - BOM Formatting : updated" & vbNewLine & _
+           "  - Analysis Sheet : updated" & vbNewLine & vbNewLine & _
+           "Run Main_GenerateCharts separately to refresh charts.", _
+           vbInformation, "Main_RunAll"
+End Sub
+
+'------------------------------------------------------------------------------
+' Main_ImportBOM
+' Opens a file picker and imports BOM values from an external Excel file.
+'------------------------------------------------------------------------------
+Public Sub Main_ImportBOM()
+    Call Import_BOMFromExternalFile
+End Sub
+
+'------------------------------------------------------------------------------
+' Main_AddStockEntry
+' Adds a new date column to Chemical_Stock and prompts for values.
+'------------------------------------------------------------------------------
+Public Sub Main_AddStockEntry()
+    Call Stock_AddNewDateEntry
+End Sub
+
+'------------------------------------------------------------------------------
+' Main_GenerateCharts
+' Rebuilds all charts in the Charts sheet.
+'------------------------------------------------------------------------------
+Public Sub Main_GenerateCharts()
+    Call Charts_Generate
+End Sub
+
+'------------------------------------------------------------------------------
+' Main_CheckWarnings
+' Prints a warning report to MsgBox based on current Analysis data.
+'------------------------------------------------------------------------------
+Public Sub Main_CheckWarnings()
+    Call Warnings_CheckAll
+End Sub
+
+'------------------------------------------------------------------------------
+' Main_SearchChemical
+' Prompts for a keyword and shows a detailed summary for matching chemicals.
+'------------------------------------------------------------------------------
+Public Sub Main_SearchChemical()
+    Call Warnings_SearchChemical
+End Sub
